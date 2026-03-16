@@ -5,10 +5,14 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 from sklearn.utils.class_weight import compute_class_weight
+from sklearn.model_selection import train_test_split
 import tensorflow as tf
+from tensorflow.keras import Model, Input
 from tensorflow.keras.models import Sequential
 from tensorflow.keras.layers import (Conv2D, MaxPooling2D, Dense, Flatten,
-                                      Dropout, BatchNormalization)
+                                      Dropout, BatchNormalization, Add,
+                                      Activation, GlobalAveragePooling2D,
+                                      Lambda)
 from tensorflow.keras.optimizers import Adam
 from tensorflow.keras.callbacks import (EarlyStopping, ReduceLROnPlateau,
                                          TensorBoard, ModelCheckpoint)
@@ -18,6 +22,8 @@ DATA_DIR = os.path.join(os.path.dirname(__file__), '..', 'data')
 RESULTS_DIR = os.path.join(os.path.dirname(__file__), '..', 'results', 'model')
 LOGS_DIR = os.path.join(os.path.dirname(__file__), '..', 'logs')
 MODEL_PATH = os.path.join(RESULTS_DIR, 'final_emotion_model.keras')
+PRETRAINED_PATH = os.path.join(RESULTS_DIR, 'pre_trained_model.keras')
+PRETRAINED_ARCH_PATH = os.path.join(RESULTS_DIR, 'pre_trained_model_architecture.txt')
 
 EMOTIONS = ['Angry', 'Disgust', 'Fear', 'Happy', 'Sad', 'Surprise', 'Neutral']
 IMG_SIZE = 48
@@ -33,47 +39,91 @@ def load_data(csv_path):
     return X, y
 
 
+def residual_block(x, filters):
+    shortcut = x
+    x = Conv2D(filters, (3, 3), padding='same')(x)
+    x = BatchNormalization()(x)
+    x = Activation('relu')(x)
+    x = Conv2D(filters, (3, 3), padding='same')(x)
+    x = BatchNormalization()(x)
+    if shortcut.shape[-1] != filters:
+        shortcut = Conv2D(filters, (1, 1), padding='same')(shortcut)
+        shortcut = BatchNormalization()(shortcut)
+    x = Add()([x, shortcut])
+    x = Activation('relu')(x)
+    return x
+
+
 def build_model():
-    model = Sequential([
-        Conv2D(64, (3, 3), padding='same', activation='relu', input_shape=(IMG_SIZE, IMG_SIZE, 1)),
-        BatchNormalization(),
-        Conv2D(64, (3, 3), padding='same', activation='relu'),
-        BatchNormalization(),
-        MaxPooling2D(2, 2),
-        Dropout(0.25),
+    inputs = Input(shape=(IMG_SIZE, IMG_SIZE, 1))
 
-        Conv2D(128, (3, 3), padding='same', activation='relu'),
-        BatchNormalization(),
-        Conv2D(128, (3, 3), padding='same', activation='relu'),
-        BatchNormalization(),
-        MaxPooling2D(2, 2),
-        Dropout(0.25),
+    x = Conv2D(64, (3, 3), padding='same', activation='relu')(inputs)
+    x = BatchNormalization()(x)
 
-        Conv2D(256, (3, 3), padding='same', activation='relu'),
-        BatchNormalization(),
-        Conv2D(256, (3, 3), padding='same', activation='relu'),
-        BatchNormalization(),
-        MaxPooling2D(2, 2),
-        Dropout(0.25),
+    x = residual_block(x, 64)
+    x = MaxPooling2D(2, 2)(x)
+    x = Dropout(0.25)(x)
 
-        Flatten(),
-        Dense(512, activation='relu'),
-        BatchNormalization(),
-        Dropout(0.5),
-        Dense(256, activation='relu'),
-        BatchNormalization(),
-        Dropout(0.5),
-        Dense(7, activation='softmax'),
-    ])
+    x = residual_block(x, 128)
+    x = MaxPooling2D(2, 2)(x)
+    x = Dropout(0.25)(x)
+
+    x = residual_block(x, 256)
+    x = MaxPooling2D(2, 2)(x)
+    x = Dropout(0.25)(x)
+
+    x = residual_block(x, 512)
+    x = GlobalAveragePooling2D()(x)
+
+    x = Dense(512, activation='relu')(x)
+    x = BatchNormalization()(x)
+    x = Dropout(0.5)(x)
+    x = Dense(256, activation='relu')(x)
+    x = BatchNormalization()(x)
+    x = Dropout(0.5)(x)
+    outputs = Dense(7, activation='softmax')(x)
+
+    model = Model(inputs, outputs)
     model.compile(
-        optimizer=Adam(learning_rate=0.0001),
-        loss='categorical_crossentropy',
+        optimizer=Adam(learning_rate=0.001),
+        loss=tf.keras.losses.CategoricalCrossentropy(label_smoothing=0.1),
         metrics=['accuracy'],
     )
     return model
 
 
-def save_learning_curves(history):
+def build_pretrained_model():
+    """MobileNetV2 backbone with grayscale → RGB conversion."""
+    inputs = Input(shape=(IMG_SIZE, IMG_SIZE, 1))
+    # MobileNetV2 expects RGB; repeat grayscale channel 3 times
+    x = Lambda(lambda t: tf.repeat(t, 3, axis=-1))(inputs)
+    # Scale to [0, 255] range expected by MobileNetV2 preprocess_input
+    x = Lambda(lambda t: tf.keras.applications.mobilenet_v2.preprocess_input(t * 255.0))(x)
+
+    base = tf.keras.applications.MobileNetV2(
+        input_shape=(IMG_SIZE, IMG_SIZE, 3),
+        include_top=False,
+        weights='imagenet',
+    )
+    base.trainable = False  # freeze backbone initially
+
+    x = base(x, training=False)
+    x = GlobalAveragePooling2D()(x)
+    x = Dense(256, activation='relu')(x)
+    x = BatchNormalization()(x)
+    x = Dropout(0.5)(x)
+    outputs = Dense(7, activation='softmax')(x)
+
+    model = Model(inputs, outputs)
+    model.compile(
+        optimizer=Adam(learning_rate=0.001),
+        loss=tf.keras.losses.CategoricalCrossentropy(label_smoothing=0.1),
+        metrics=['accuracy'],
+    )
+    return model, base
+
+
+def save_learning_curves(history, path):
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5))
 
     ax1.plot(history.history['accuracy'], label='Train')
@@ -91,24 +141,25 @@ def save_learning_curves(history):
     ax2.legend()
 
     plt.tight_layout()
-    path = os.path.join(RESULTS_DIR, 'learning_curves.png')
     plt.savefig(path)
     print(f'Saved learning curves to {path}')
 
 
-def save_architecture(model):
-    path = os.path.join(RESULTS_DIR, 'final_emotion_model_arch.txt')
+def save_architecture(model, path, notes):
     with open(path, 'w') as f:
         model.summary(print_fn=lambda x: f.write(x + '\n'))
         f.write('\n--- Architecture Explanation ---\n')
-        f.write('Three convolutional blocks, each with two Conv2D layers followed by BatchNormalization,\n')
-        f.write('MaxPooling2D, and Dropout. Filter sizes increase from 64 to 128 to 256 to capture\n')
-        f.write('progressively more abstract features. BatchNorm stabilizes training; Dropout prevents\n')
-        f.write('overfitting. Two fully-connected Dense layers (512 and 256 units) with Dropout before\n')
-        f.write('the final 7-class softmax output. Adam optimizer with lr=0.0001 for stable convergence.\n')
-        f.write('Data augmentation (flips, shifts, zoom, rotation) and class weights compensate for\n')
-        f.write('the class imbalance in FER-2013 (Disgust is underrepresented).\n')
+        f.write(notes)
     print(f'Saved architecture to {path}')
+
+
+def make_callbacks(model_path, log_dir):
+    return [
+        EarlyStopping(monitor='val_loss', patience=10, restore_best_weights=True, verbose=1),
+        ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=5, min_lr=1e-6, verbose=1),
+        TensorBoard(log_dir=log_dir, histogram_freq=1),
+        ModelCheckpoint(model_path, monitor='val_accuracy', save_best_only=True, verbose=1),
+    ]
 
 
 def main():
@@ -116,55 +167,104 @@ def main():
     os.makedirs(LOGS_DIR, exist_ok=True)
 
     print('Loading training data...')
-    X_train, y_train = load_data(os.path.join(DATA_DIR, 'train.csv'))
-    print(f'Train samples: {len(X_train)}')
+    X, y = load_data(os.path.join(DATA_DIR, 'train.csv'))
+    print(f'Total samples: {len(X)}')
 
-    # Split off 20% for validation
-    split = int(len(X_train) * 0.8)
-    X_val, y_val = X_train[split:], y_train[split:]
-    X_train, y_train = X_train[:split], y_train[:split]
+    # Stratified split to ensure balanced classes in val set
+    X_train, X_val, y_train, y_val = train_test_split(
+        X, y, test_size=0.2, random_state=42, stratify=np.argmax(y, axis=1)
+    )
+    print(f'Train: {len(X_train)}  Val: {len(X_val)}')
 
-    # Class weights to handle imbalance
     class_labels = np.argmax(y_train, axis=1)
     weights = compute_class_weight('balanced', classes=np.arange(7), y=class_labels)
     class_weight = dict(enumerate(weights))
 
     datagen = ImageDataGenerator(
-        rotation_range=10,
-        width_shift_range=0.1,
-        height_shift_range=0.1,
+        rotation_range=15,
+        width_shift_range=0.15,
+        height_shift_range=0.15,
         horizontal_flip=True,
-        zoom_range=0.1,
+        zoom_range=0.15,
+        shear_range=0.1,
     )
     datagen.fit(X_train)
 
+    # ── Custom CNN (required) ──────────────────────────────────────────────
+    print('\n=== Training custom CNN ===')
     model = build_model()
     model.summary()
-    save_architecture(model)
+    save_architecture(model, os.path.join(RESULTS_DIR, 'final_emotion_model_arch.txt'),
+        'ResNet-style architecture with residual blocks. Four stages of increasing filter '
+        'depth (64→128→256→512), each with skip connections that allow gradients to flow '
+        'directly through the network, avoiding vanishing gradients. GlobalAveragePooling '
+        'replaces Flatten to reduce parameters and overfitting. Label smoothing (0.1) handles '
+        'noisy FER-2013 labels. Adam with lr=0.001, decayed via ReduceLROnPlateau. '
+        'Stratified train/val split ensures balanced class representation.\n')
 
-    callbacks = [
-        EarlyStopping(monitor='val_loss', patience=10, restore_best_weights=True, verbose=1),
-        ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=5, verbose=1),
-        TensorBoard(log_dir=LOGS_DIR, histogram_freq=1),
-        ModelCheckpoint(MODEL_PATH, monitor='val_accuracy', save_best_only=True, verbose=1),
-    ]
-
-    print('Training...')
     history = model.fit(
         datagen.flow(X_train, y_train, batch_size=BATCH_SIZE),
         steps_per_epoch=len(X_train) // BATCH_SIZE,
         epochs=EPOCHS,
         validation_data=(X_val, y_val),
         class_weight=class_weight,
-        callbacks=callbacks,
+        callbacks=make_callbacks(MODEL_PATH, os.path.join(LOGS_DIR, 'custom')),
     )
 
-    save_learning_curves(history)
+    save_learning_curves(history, os.path.join(RESULTS_DIR, 'learning_curves.png'))
+    pd.DataFrame(history.history).to_csv(
+        os.path.join(RESULTS_DIR, 'training_history.csv'), index=False)
+    print(f'Custom CNN saved to {MODEL_PATH}')
 
-    history_path = os.path.join(RESULTS_DIR, 'training_history.csv')
-    pd.DataFrame(history.history).to_csv(history_path, index=False)
-    print(f'Saved training history to {history_path}')
-    print(f'Model saved to {MODEL_PATH}')
+    # ── MobileNetV2 transfer learning (optional) ───────────────────────────
+    print('\n=== Training MobileNetV2 transfer learning model (optional) ===')
+    pretrained_model, base = build_pretrained_model()
+
+    # Phase 1: train head only
+    h1 = pretrained_model.fit(
+        datagen.flow(X_train, y_train, batch_size=BATCH_SIZE),
+        steps_per_epoch=len(X_train) // BATCH_SIZE,
+        epochs=20,
+        validation_data=(X_val, y_val),
+        class_weight=class_weight,
+        callbacks=make_callbacks(PRETRAINED_PATH, os.path.join(LOGS_DIR, 'pretrained_phase1')),
+    )
+
+    # Phase 2: unfreeze top layers and fine-tune
+    base.trainable = True
+    for layer in base.layers[:-30]:
+        layer.trainable = False
+
+    pretrained_model.compile(
+        optimizer=Adam(learning_rate=1e-5),
+        loss=tf.keras.losses.CategoricalCrossentropy(label_smoothing=0.1),
+        metrics=['accuracy'],
+    )
+
+    h2 = pretrained_model.fit(
+        datagen.flow(X_train, y_train, batch_size=32),
+        steps_per_epoch=len(X_train) // 32,
+        epochs=EPOCHS,
+        validation_data=(X_val, y_val),
+        class_weight=class_weight,
+        callbacks=make_callbacks(PRETRAINED_PATH, os.path.join(LOGS_DIR, 'pretrained_phase2')),
+    )
+
+    # Merge histories for the plot
+    combined = {k: h1.history[k] + h2.history[k] for k in h1.history}
+    save_learning_curves(
+        type('H', (), {'history': combined})(),
+        os.path.join(RESULTS_DIR, 'pretrained_learning_curves.png'),
+    )
+    pd.DataFrame(combined).to_csv(
+        os.path.join(RESULTS_DIR, 'pretrained_training_history.csv'), index=False)
+
+    save_architecture(pretrained_model, PRETRAINED_ARCH_PATH,
+        'MobileNetV2 backbone (pretrained on ImageNet) with grayscale→RGB channel '
+        'repetition. Frozen backbone during phase 1 (head-only training, 20 epochs). '
+        'Phase 2 unfreezes the last 30 layers for fine-tuning at lr=1e-5. '
+        'GlobalAveragePooling + Dense(256) + Dropout head. Label smoothing 0.1.\n')
+    print(f'Pretrained model saved to {PRETRAINED_PATH}')
 
 
 if __name__ == '__main__':
