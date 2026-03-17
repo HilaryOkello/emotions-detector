@@ -1,5 +1,4 @@
 data/
 emotions-detector.zip
 scripts/__pycache__/
-results/model/*.keras
 results/model/*.pkl
