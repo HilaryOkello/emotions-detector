@@ -18,7 +18,13 @@ pip install -r requirements.txt
 
 ## Dataset
 
-Download the FER-2013 dataset and place `train.csv` and `test_with_emotions.csv` in the `data/` directory.
+The dataset files are not included in the repository due to their size (~350 MB). Run the download script after cloning:
+
+```bash
+python scripts/download_data.py
+```
+
+This downloads and extracts the FER-2013 dataset (`train.csv`, `test.csv`, `test_with_emotions.csv`) into the `data/` directory automatically.
 
 ## Usage
 
