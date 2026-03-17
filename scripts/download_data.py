@@ -6,7 +6,6 @@ Usage:
 """
 import os
 import zipfile
-import shutil
 import urllib.request
 
 URL = 'https://assets.01-edu.org/ai-branch/project3/emotions-detector.zip'
@@ -32,21 +31,9 @@ def main():
     download_with_progress(URL, ZIP_PATH)
 
     print('Extracting ...')
+    project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
     with zipfile.ZipFile(ZIP_PATH, 'r') as zf:
-        zf.extractall(os.path.dirname(ZIP_PATH))
-
-    # The zip extracts to emotions-detector/data/
-    extracted_data = os.path.join(os.path.dirname(__file__), '..', 'emotions-detector', 'data')
-    if os.path.exists(extracted_data):
-        for fname in os.listdir(extracted_data):
-            src = os.path.join(extracted_data, fname)
-            dst = os.path.join(DEST_DIR, fname)
-            shutil.move(src, dst)
-            print(f'  Moved {fname}')
-        shutil.rmtree(os.path.join(os.path.dirname(__file__), '..', 'emotions-detector'))
-    else:
-        print(f'WARNING: expected extracted folder not found at {extracted_data}')
-        print('Please manually copy the CSV files into the data/ directory.')
+        zf.extractall(project_root)
 
     os.remove(ZIP_PATH)
     print(f'\nDone. Files in data/: {os.listdir(DEST_DIR)}')
